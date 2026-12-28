@@ -7,12 +7,14 @@ sys.setrecursionlimit(10000)
 def solve_one(U, masks_in):
     """Exact minimum set cover for one instance.
 
-    Decision search: compute a lower bound, then test k = lb, lb+1, ...
-    with a depth-first search for a cover of k subsets.  Branching picks
-    the uncovered element with the fewest covering subsets (elements are
-    renumbered so that this is simply the lowest uncovered bit).
-    Pruning: a static size-prefix bound and a greedy packing bound
-    (elements no two of which share a subset each need their own subset).
+    Decision search: compute a lower bound (greedy packing and a static
+    size-prefix bound), then test k = lb, lb+1, ...  For each k a small
+    beam search first tries to find a cover of k subsets (finding one is
+    often the expensive part for plain DFS); if the beam misses, an exact
+    depth-first search decides k.  Elements are renumbered by increasing
+    degree so the lowest uncovered bit is a minimum-degree element to
+    branch on.  The greedy cover size is an upper bound, so the search
+    never tests k beyond it.
     """
     full = (1 << U) - 1
     if U == 0:
@@ -29,24 +31,25 @@ def solve_one(U, masks_in):
     masks = []
     for m in uniq:
         for k in masks:
-            if m | k == k:
+            if m & k == m:
                 break
         else:
             masks.append(m)
 
-    # Renumber elements by increasing degree (then conflict size), so the
-    # lowest uncovered bit is a minimum-degree uncovered element.
+    # Renumber elements by increasing degree (then average covering-set
+    # size), so the lowest uncovered bit is a minimum-degree uncovered
+    # element.
     deg = [0] * U
-    conf0 = [0] * U
+    sz = [0] * U
     for m in masks:
+        s = m.bit_count()
         mm = m
         while mm:
-            lsb = mm & -mm
-            e = lsb.bit_length() - 1
+            e = (mm & -mm).bit_length() - 1
             deg[e] += 1
-            conf0[e] |= m
-            mm ^= lsb
-    order = sorted(range(U), key=lambda e: (deg[e], conf0[e].bit_count()))
+            sz[e] += s
+            mm &= mm - 1
+    order = sorted(range(U), key=lambda e: (deg[e], sz[e]))
     pos = [0] * U
     for new, old in enumerate(order):
         pos[old] = new
@@ -55,29 +58,16 @@ def solve_one(U, masks_in):
         nm = 0
         mm = m
         while mm:
-            lsb = mm & -mm
-            nm |= 1 << pos[lsb.bit_length() - 1]
-            mm ^= lsb
+            nm |= 1 << pos[(mm & -mm).bit_length() - 1]
+            mm &= mm - 1
         remapped.append(nm)
     masks = remapped
 
-    cov = [[] for _ in range(U)]       # element -> subsets covering it
-    conflict = [0] * U                  # element -> elements sharing a subset
-    for m in masks:
-        mm = m
-        while mm:
-            lsb = mm & -mm
-            e = lsb.bit_length() - 1
-            cov[e].append(m)
-            conflict[e] |= m
-            mm ^= lsb
-    conflict = tuple(conflict)
-
-    # Order branch options: subsets of one greedy cover first, then by
-    # rarity score (sum of 1/degree over elements).  Finding a cover at
-    # k = optimum quickly matters as much as pruning the k-1 proof.
+    # Greedy cover: an upper bound, and its subsets are tried first when
+    # branching.
     unc = full
-    greedy_set = set()
+    greedy = set()
+    ub = 0
     while unc:
         bm = 0
         bg = -1
@@ -86,20 +76,24 @@ def solve_one(U, masks_in):
             if g > bg:
                 bg = g
                 bm = m
-        greedy_set.add(bm)
+        greedy.add(bm)
         unc &= ~bm
-    rarity = [1.0 / deg[order[e]] for e in range(U)]
-    score = {}
-    for m in masks:
-        s = 0.0
+        ub += 1
+
+    # Build cov/conflict iterating masks in branch-preference order, so
+    # each cov list comes out sorted for free.
+    ordered = sorted(masks, key=lambda m: (m not in greedy, -m.bit_count()))
+    cov = [[] for _ in range(U)]       # element -> subsets covering it
+    conflict = [0] * U                  # element -> elements sharing a subset
+    for m in ordered:
         mm = m
         while mm:
-            lsb = mm & -mm
-            s += rarity[lsb.bit_length() - 1]
-            mm ^= lsb
-        score[m] = s
-    cov = [tuple(sorted(c, key=lambda m: (m not in greedy_set, -score[m])))
-           for c in cov]
+            e = (mm & -mm).bit_length() - 1
+            cov[e].append(m)
+            conflict[e] |= m
+            mm &= mm - 1
+    cov = [tuple(c) for c in cov]
+    conflict = tuple(conflict)
 
     # Static size bound: r subsets cover at most pref[r] elements.
     sizes = sorted((m.bit_count() for m in masks), reverse=True)
@@ -107,56 +101,80 @@ def solve_one(U, masks_in):
     for s in sizes:
         pref.append(pref[-1] + s)
 
-    def packing(unc, need):
-        # Greedy maximal set of elements pairwise sharing no subset.
-        # Returns early once the count exceeds `need`.
-        rest = unc
-        cnt = 0
-        while rest:
-            e = (rest & -rest).bit_length() - 1
-            cnt += 1
-            if cnt > need:
-                return cnt
-            rest &= ~conflict[e]
-        return cnt
-
-    lb = packing(full, U)
+    # Greedy packing bound: elements no two of which share a subset each
+    # need their own subset.
+    rest = full
+    lb = 0
+    while rest:
+        e = (rest & -rest).bit_length() - 1
+        lb += 1
+        rest &= ~conflict[e]
     k = 0
     while pref[k] < U:
         k += 1
     if k > lb:
         lb = k
-    if len(greedy_set) <= lb:
+    if ub <= lb:
         return lb
 
-    def can(k):
-        fail = {}
+    fail = {}
 
-        def dfs(unc, r):
-            if not unc:
-                return True
-            if r == 0:
-                return False
-            if unc.bit_count() > pref[r]:
-                return False
-            prev = fail.get(unc)
-            if prev is not None and prev >= r:
-                return False
-            if packing(unc, r) > r:
+    def dfs(unc, r, cov=cov, conflict=conflict, pref=pref, fail=fail):
+        if not unc:
+            return True
+        if r == 0 or unc.bit_count() > pref[r]:
+            return False
+        prev = fail.get(unc)
+        if prev is not None and prev >= r:
+            return False
+        # Packing bound, early exit once it exceeds the budget.
+        rest = unc
+        cnt = 0
+        while rest:
+            e = (rest & -rest).bit_length() - 1
+            cnt += 1
+            if cnt > r:
                 fail[unc] = r
                 return False
-            for m in cov[(unc & -unc).bit_length() - 1]:
-                if dfs(unc & ~m, r - 1):
-                    return True
-            fail[unc] = r
-            return False
+            rest &= ~conflict[e]
+        for m in cov[(unc & -unc).bit_length() - 1]:
+            if dfs(unc & ~m, r - 1):
+                return True
+        fail[unc] = r
+        return False
 
-        return dfs(full, k)
+    def beam(k, cov=cov, pref=pref):
+        # Bounded-width breadth search for a cover of k subsets, keeping
+        # the states with the fewest uncovered elements.  Heuristic only:
+        # a miss proves nothing, the exact DFS still decides k.
+        states = {full}
+        for d in range(k):
+            r = k - d
+            new = set()
+            for unc in states:
+                if unc.bit_count() > pref[r]:
+                    continue
+                for m in cov[(unc & -unc).bit_length() - 1]:
+                    child = unc & ~m
+                    if not child:
+                        return True
+                    new.add(child)
+            if not new:
+                return False
+            if len(new) > 32:
+                new = set(sorted(new, key=lambda x: x.bit_count())[:32])
+            states = new
+        return False
 
     k = lb
-    while not can(k):
+    while k < ub:
+        if beam(k):
+            return k
+        fail.clear()
+        if dfs(full, k):
+            return k
         k += 1
-    return k
+    return ub
 
 
 def solve_bytes(raw):
