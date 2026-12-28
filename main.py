@@ -267,8 +267,29 @@ def solve_one(U, masks):
     dfs(full, 0)
     return best
 
+def read_input():
+    # Compatible input: file path argument, else .in file in
+    # MAKEFUN_INPUT_DIR (or /input), else stdin.
+    import os
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], "rb") as f:
+            return f.read(), os.path.basename(sys.argv[1])
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    try:
+        files = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+        if not files:
+            files = sorted(os.listdir(in_dir))
+        if files:
+            with open(os.path.join(in_dir, files[0]), "rb") as f:
+                return f.read(), files[0]
+    except OSError:
+        pass
+    return sys.stdin.buffer.read(), "input.in"
+
+
 def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
+    raw, in_name = read_input()
+    data = list(map(int, raw.split()))
     if not data:
         return
     t = data[0]
@@ -292,7 +313,19 @@ def main():
                         mask |= 1 << e
             masks.append(mask)
         out.append(str(solve_one(U, masks)))
-    sys.stdout.write("\n".join(out))
+    result = "\n".join(out)
+    if result:
+        result += "\n"
+    sys.stdout.write(result)
+    import os
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if out_dir and os.path.isdir(out_dir):
+        out_name = os.path.splitext(in_name)[0] + ".out"
+        try:
+            with open(os.path.join(out_dir, out_name), "w") as f:
+                f.write(result)
+        except OSError:
+            pass
 
 if __name__ == "__main__":
     main()
